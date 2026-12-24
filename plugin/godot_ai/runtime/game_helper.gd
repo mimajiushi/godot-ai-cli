@@ -65,6 +65,11 @@ const ErrorCodes := preload("res://addons/godot_ai/utils/error_codes.gd")
 ## path, not class_name: this autoload runs in the game process and must not
 ## depend on the editor's global-class cache being warm.
 const ScreenshotEncode := preload("res://addons/godot_ai/utils/screenshot_encode.gd")
+## Eval wrapper source builder, shared with the editor-side debugger plugin:
+## the editor compiles the same wrapper before sending mcp:eval so a parse
+## error never reaches this process (there it would park a debug build in the
+## engine's debugger interrupt loop).
+const EvalScript := preload("res://addons/godot_ai/utils/eval_script.gd")
 
 var _registered := false
 ## Captures game-process print, warning, and error output for the editor.
@@ -104,6 +109,8 @@ var _last_frames_advance_msec: int = -1
 ## reply reports whether the _process beacon is actually advancing rather
 ## than merely proving that the capture was registered once.
 var _last_eval_liveness_reply: Dictionary = {}
+## Test/diagnostic seam: the custom monitor names last sent to the profiler.
+var _last_monitor_names_reply: Array = []
 var _last_input_msec := -1
 var _last_input_report_msec := -1
 const MCP_INJECTED_INPUT := &"godot_ai_injected"
@@ -240,7 +247,21 @@ func _on_debug_message(message: String, data: Array) -> bool:
 			## 时本消息可能不被处理（编辑器侧已在响应里如实标注）。
 			DisplayServer.window_move_to_foreground()
 			return true
+		"monitor_names":
+			_reply_monitor_names()
+			return true
 	return false
+
+
+## The engine announces custom Performance monitor names only when the set
+## changes ("performance:profile_names"), usually once at boot, so a profiler
+## capture started later would see unlabeled values. The editor asks here
+## when a capture starts.
+func _reply_monitor_names() -> void:
+	var names: Array = Performance.get_custom_monitor_names().map(func(n): return str(n))
+	_last_monitor_names_reply = names
+	if EngineDebugger.is_active():
+		EngineDebugger.send_message("mcp:monitor_names_response", [names, OS.get_processor_count()])
 
 
 ## #859: answer from the debugger capture without awaiting a game frame. The
@@ -375,7 +396,7 @@ func _capture_and_reply(
 		_reply_error(request_id, "Root viewport has no texture (headless?)")
 		return
 
-	var image := texture.get_image()
+	var image := ScreenshotEncode.read_viewport_texture(texture)
 	if image == null or image.is_empty():
 		_reply_error(request_id, "Captured an empty image from game viewport")
 		return
@@ -463,6 +484,8 @@ func _handle_game_command(data: Array) -> void:
 			result = _game_get_ui_elements(json.data)
 		"input_key":
 			result = _game_input_key(json.data)
+		"type_text":
+			result = _game_type_text(json.data)
 		"input_mouse":
 			result = _game_input_mouse(json.data)
 		"input_warp":
@@ -768,18 +791,183 @@ func _eval_parent() -> Node:
 	return scene_root if scene_root != null else self
 
 
+## Cap on a single type_text payload, mirrored by the server-side handler
+## (handlers/game.py::MAX_TYPE_TEXT_LENGTH) so one call cannot stall the main
+## thread with unbounded synchronous Input.parse_input_event calls.
+const MAX_TYPE_TEXT_LENGTH := 4096
+
+
+
 func _game_input_key(params: Dictionary) -> Dictionary:
+	var built := _build_key_event(params)
+	if built.has("input"):
+		_parse_mcp_input(built.input)
+		Input.flush_buffered_events()
+	return built.reply
+
+
+## Build the InputEventKey for input_key without injecting it, so editor-side
+## tests can inspect event fields directly (mirrors _build_mouse_event).
+func _build_key_event(params: Dictionary) -> Dictionary:
 	var key_name := str(params.get("key", ""))
-	var keycode := OS.find_keycode_from_string(key_name)
-	if keycode == KEY_NONE:
-		return {"sent": false, "error": "Unknown key: %s" % key_name}
+	var unicode_result := _resolve_unicode_param(params.get("unicode", null))
+	if unicode_result.has("error"):
+		return {"reply": {"sent": false, "error": unicode_result.error}}
+	var has_unicode: bool = bool(unicode_result.present)
+	var codepoint: int = int(unicode_result.codepoint)
+
+	var keycode: Key = KEY_NONE
+	if not key_name.is_empty():
+		keycode = OS.find_keycode_from_string(key_name)
+		if keycode == KEY_NONE:
+			return {"reply": {"sent": false, "error": "Unknown key: %s" % key_name}}
+	elif not has_unicode or codepoint <= 0:
+		return {"reply": {"sent": false, "error": "Unknown key: %s" % key_name}}
+
 	var ev := InputEventKey.new()
 	ev.keycode = keycode
 	ev.physical_keycode = keycode
+	ev.key_label = keycode
+	ev.unicode = codepoint
 	ev.pressed = bool(params.get("pressed", true))
 	ev.echo = bool(params.get("echo", false))
-	_parse_mcp_input(ev)
-	return {"sent": true, "key": key_name, "pressed": ev.pressed}
+	var reply := {"sent": true, "key": key_name, "pressed": ev.pressed}
+	if has_unicode:
+		reply["unicode"] = codepoint
+	return {"input": ev, "reply": reply}
+
+
+func _resolve_unicode_param(value: Variant) -> Dictionary:
+	if value == null:
+		return {"present": false, "codepoint": 0}
+	if value is String:
+		var text: String = value
+		if text.length() != 1:
+			return {"error": "unicode string must be a single character (got length %d)" % text.length()}
+		var cp := text.unicode_at(0)
+		if cp >= 0xD800 and cp <= 0xDFFF:
+			return {"error": "unicode codepoint must not be a UTF-16 surrogate"}
+		return {"present": true, "codepoint": cp}
+	if _is_number(value):
+		var num := float(value)
+		if not is_finite(num) or num != floor(num):
+			return {"error": "unicode must be an integer codepoint (got %s)" % str(value)}
+		var cp := int(num)
+		if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
+			return {"error": "unicode codepoint out of range: %d" % cp}
+		return {"present": true, "codepoint": cp}
+	return {"error": "unicode must be an integer codepoint or single-character string (got %s)" % type_string(typeof(value))}
+
+
+func _game_type_text(params: Dictionary) -> Dictionary:
+	var built := _build_type_text_events(params)
+	if built.has("events"):
+		var events: Array[InputEventKey] = built.events
+		for ev in events:
+			_parse_mcp_input(ev)
+		Input.flush_buffered_events()
+	return built.reply
+
+
+## Build the ordered press/release InputEventKey sequence for type_text without
+## injecting it, so tests can verify codepoints, keycodes, shift state, and
+## submit behavior without mutating live input state.
+func _build_type_text_events(params: Dictionary) -> Dictionary:
+	var raw_text: Variant = params.get("text", null)
+	if not (raw_text is String):
+		return {"reply": {"sent": false, "error": "text must be a string"}}
+	var text: String = raw_text
+	if text.is_empty():
+		return {"reply": {"sent": false, "error": "text must not be empty"}}
+	if text.length() > MAX_TYPE_TEXT_LENGTH:
+		return {"reply": {"sent": false, "error": "text exceeds cap of %d characters (got %d)" % [MAX_TYPE_TEXT_LENGTH, text.length()]}}
+
+	var submit_raw: Variant = params.get("submit", false)
+	if not (submit_raw is bool):
+		return {"reply": {"sent": false, "error": "submit must be a boolean"}}
+	var submit: bool = submit_raw
+
+	var events: Array[InputEventKey] = []
+	var typed_count := 0
+	var i := 0
+	while i < text.length():
+		var cp := text.unicode_at(i)
+		if cp == 13:  # '\r' (collapse '\r\n' into a single Enter)
+			if i + 1 < text.length() and text.unicode_at(i + 1) == 10:
+				i += 1
+			_append_key_tap(events, KEY_ENTER, 0, false)
+			typed_count += 1
+		elif cp == 10:  # '\n'
+			_append_key_tap(events, KEY_ENTER, 0, false)
+			typed_count += 1
+		elif cp == 9:  # '\t'
+			_append_key_tap(events, KEY_TAB, 0, false)
+			typed_count += 1
+		elif cp < 32 or cp == 127 or (cp >= 0x80 and cp <= 0x9F) or (cp >= 0xD800 and cp <= 0xDFFF):
+			return {"reply": {"sent": false, "error": "Unsupported control character U+%04X in text" % cp}}
+		else:
+			var kc := _keycode_for_codepoint(cp)
+			var shifted := cp >= 65 and cp <= 90
+			_append_key_tap(events, kc, cp, shifted)
+			typed_count += 1
+		i += 1
+
+	if submit:
+		_append_key_tap(events, KEY_ENTER, 0, false)
+
+	var viewport := get_viewport()
+	var focus_owner := viewport.gui_get_focus_owner() if viewport != null else null
+	var focus_path := _runtime_path(focus_owner) if focus_owner != null else ""
+
+	return {
+		"events": events,
+		"reply": {
+			"sent": true,
+			"text": text,
+			"characters_typed": typed_count,
+			"events_sent": events.size(),
+			"submitted": submit,
+			"focus_owner": focus_path,
+		},
+	}
+
+
+static func _append_key_tap(
+	events: Array[InputEventKey], keycode: Key, unicode_cp: int, shifted: bool
+) -> void:
+	var press := InputEventKey.new()
+	press.keycode = keycode
+	press.physical_keycode = keycode
+	press.key_label = keycode
+	press.unicode = unicode_cp
+	press.shift_pressed = shifted
+	press.pressed = true
+	press.echo = false
+	events.append(press)
+
+	var release := InputEventKey.new()
+	release.keycode = keycode
+	release.physical_keycode = keycode
+	release.key_label = keycode
+	release.unicode = 0
+	## Keep the press's modifier state on the release so uppercase taps pair
+	## correctly across both halves of the key event.
+	release.shift_pressed = shifted
+	release.pressed = false
+	release.echo = false
+	events.append(release)
+
+
+## Map printable ASCII codepoints to their Godot Key constant so both
+## unicode-driven controls (LineEdit/TextEdit) and keycode-driven scripts see
+## realistic events. Non-ASCII characters (CJK, emoji, etc.) use KEY_NONE with
+## ev.unicode carrying the codepoint, matching OS IME input in Godot 4.
+static func _keycode_for_codepoint(cp: int) -> Key:
+	if cp >= 97 and cp <= 122:
+		return (cp - 32) as Key
+	if (cp >= 32 and cp <= 96) or (cp >= 123 and cp <= 126):
+		return cp as Key
+	return KEY_NONE
 
 
 const MOUSE_BUTTONS := {
@@ -994,6 +1182,10 @@ func _game_node_screen_rect(params: Dictionary) -> Dictionary:
 	var canvas_rect: Rect2
 	if item.has_method("get_rect"):
 		var local_rect: Rect2 = item.get_rect()
+		if item is Control:
+			## fork patch 修复（RS-052 非原点翻倍回归）：Control.get_rect() 的 position 已是父空间坐标（节点 position），
+			## 而 xform 已含节点平移；在节点自身局部坐标下 Control 左上角恒为 (0,0)，直接用会把位置加两次。
+			local_rect = Rect2(Vector2.ZERO, local_rect.size)
 		## 画布坐标下的包围盒：xform 已含 viewport 的 canvas_transform；用两个
 		## 角点 expand 而不是 Rect2 变换，负缩放/镜像也不会翻成负尺寸。
 		var corner_a := xform * local_rect.position
@@ -1567,7 +1759,7 @@ func _handle_eval(data: Array) -> void:
 	_eval_token_counter += 1
 	var token := str(_eval_token_counter)
 	var run_fn := "_mcp_run_%s" % token
-	var script_source := _build_eval_script_source(run_fn, code)
+	var script_source := EvalScript._build_eval_script_source(run_fn, code)
 
 	## Snapshot the logger's script-error seq BEFORE running so we only attribute
 	## errors raised by this eval. In a debug build a parse error aborts reload()
@@ -1621,13 +1813,16 @@ func _handle_eval(data: Array) -> void:
 		_reply_eval_error(request_id, "Internal error: eval wrapper is missing execute().")
 		return
 
+	var holder := {"done": false, "value": null, "abandoned": false}
 	## Register in-flight BEFORE running: a runtime error aborts execute() (and
 	## may unwind this function) before we could record it afterward, and the
 	## editor probe / poll loop need the entry to attribute and report the error.
+	## `holder` rides along so a report made outside this poll loop (the editor's
+	## eval_check probe while the game is parked in a debugger break) can mark
+	## it abandoned — otherwise this loop would later double-reply for a request
+	## the editor already answered.
 	_inflight_evals[request_id] = {
-		"node": temp_node,
-		"token": token,
-		"baseline": baseline,
+		"node": temp_node, "token": token, "baseline": baseline, "holder": holder,
 		## godot-ai-cli fork patch: prints 捕获基线与开关一并记录，运行时错误/
 		## 守护错误路径回报已捕获 prints 时用。
 		"prints_baseline": prints_baseline,
@@ -1639,21 +1834,33 @@ func _handle_eval(data: Array) -> void:
 	## (#488's hung-await guard). A plain `await temp_node.execute()` has no
 	## escape hatch: if user code never returns, we never reach the reply/cleanup
 	## below and the request hangs with the node leaked.
-	var holder := {"done": false, "value": null, "abandoned": false}
 	_drive_eval(temp_node, holder)
 
 	var tree := get_tree()
 	var deadline_ms := int(EVAL_TIMEOUT_SEC * 1000.0)
 	var start_ms := Time.get_ticks_msec()
-	while not holder["done"] and (Time.get_ticks_msec() - start_ms) < deadline_ms:
+	while (
+		not holder["done"]
+		and not holder["abandoned"]
+		and (Time.get_ticks_msec() - start_ms) < deadline_ms
+	):
 		## #490 focused fast path: a runtime error aborts _drive_eval (holder
 		## never completes), so check each frame whether THIS eval's token now
 		## appears in a logged error and report it immediately. (Backgrounded,
 		## this loop is frozen and the editor probe does the same job.)
+		## _try_report_eval_runtime_error marks the holder abandoned itself, so
+		## a probe-reported error exits the loop through the same flag below.
 		if _try_report_eval_runtime_error(request_id):
-			holder["abandoned"] = true
 			return
 		await tree.process_frame
+
+	## The editor's eval_check probe may have reported this eval's runtime
+	## error while this poll loop was frozen (a debug build parks the game in
+	## the engine's debugger interrupt loop). The editor already replied for
+	## the request and resumed the game — return without a second reply: no
+	## timeout error, no spurious mcp:eval_response on a clean finish.
+	if holder["abandoned"]:
+		return
 
 	if not holder["done"]:
 		## Past the 8s deadline. Disambiguate a runtime error (its token is in a
@@ -1788,6 +1995,14 @@ func _try_report_eval_runtime_error(request_id: String) -> bool:
 	if text.is_empty():
 		return false
 	_inflight_evals.erase(request_id)
+	## The report may have come from the editor's eval_check probe while this
+	## eval's poll loop was suspended (a debug build parks the game in the
+	## engine's debugger interrupt loop until the editor resumes it). Mark the
+	## holder abandoned so the resumed loop returns instead of double-replying.
+	## Older hand-written in-flight entries (tests) may carry no holder — the
+	## missing-key default tolerates that.
+	var holder: Dictionary = entry.get("holder", {})
+	holder["abandoned"] = true
 	var node: Node = entry["node"]
 	if node != null and is_instance_valid(node):
 		node.queue_free()
@@ -1815,139 +2030,18 @@ func _handle_eval_check(data: Array) -> void:
 	_try_report_eval_runtime_error(request_id)
 
 
-## `execute()` always returns, so it carries a return type. The inner function
-## holds caller code that need not return on every path; a declared return type
-## there makes Godot reject it with "Not all code paths return a value". It
-## stays untyped and suppresses `untyped_declaration` on its own declaration
-## instead (#1119). The annotation shares the `func` line so the line numbers
-## reported for caller code do not move.
-## godot-ai-cli fork patch: 包装脚本的两处 fork 增强——用户代码先过
-## _rewrite_dollar_refs（$NodeName → __sn("NodeName")），再在末尾追加
-## _SN_HELPER_SOURCE（__sn 辅助方法定义）；两者都不改变用户代码行号。
+# godot-ai-cli fork patch: 委托给 EvalScript 单一实现，供运行时与编辑器预编译共用（兼容既有 fork 单测入口）
+const _SN_HELPER_SOURCE := EvalScript._SN_HELPER_SOURCE
+
+
+# godot-ai-cli fork patch: 委托入口，真实实现已收口到 utils/eval_script.gd
 static func _build_eval_script_source(run_fn: String, code: String) -> String:
-	return (
-		"extends Node\n"
-		+ "func execute() -> Variant:\n"
-		+ "\treturn await %s()\n\n" % run_fn
-		+ "@warning_ignore(\"untyped_declaration\") func %s():\n" % run_fn
-		+ _indent_eval_code(_rewrite_dollar_refs(code))
-		+ "\n" + _SN_HELPER_SOURCE
-	)
+	return EvalScript._build_eval_script_source(run_fn, code)
 
 
-static func _indent_eval_code(code: String) -> String:
-	var lines: PackedStringArray = code.split("\n")
-	var out := ""
-	for line in lines:
-		out += "\t" + line + "\n"
-	return out
-
-
-## godot-ai-cli fork patch: __sn 辅助方法的源码，注入 eval 包装脚本末尾
-## （放在用户代码之后，用户代码的行号不受影响）。同时被测试复用以直接
-## 验证 __sn 语义——编辑器里端到端跑 _handle_eval 不可行（运行时编译的
-## 非 @tool 脚本是 placeholder），语义覆盖只能靠 @tool 副本直接调用。
-const _SN_HELPER_SOURCE := (
-	"# 解析 $NodeName 引用：优先运行场景根（编辑器内退回被编辑场景根，\n"
-	+ "# 与 _current_scene_root 同策略），再退回自身（保持原 get_node 语义）\n"
-	+ "func __sn(path: String) -> Node:\n"
-	+ "\tvar scene := get_tree().current_scene\n"
-	+ "\tif scene == null and Engine.is_editor_hint():\n"
-	+ "\t\tvar editor := Engine.get_singleton(&\"EditorInterface\")\n"
-	+ "\t\tif editor:\n"
-	+ "\t\t\tscene = editor.get_edited_scene_root()\n"
-	+ "\tif scene != null and scene.has_node(path):\n"
-	+ "\t\treturn scene.get_node(path)\n"
-	+ "\treturn get_node_or_null(path)\n"
-)
-
-
-## godot-ai-cli fork patch: 把 eval 用户代码里的 $NodeName 引用改写为
-## __sn("NodeName") 调用。eval 临时节点挂在场景根下，但 GDScript 的 $ 只
-## 查找执行节点自身的直接子节点（实测 Godot 4.7），永远找不到场景根的
-## 子节点；改写后由 __sn 优先在运行场景根解析（文档示例语义），找不到时
-## 退回节点自身相对查找（原 get_node 语义）。
-##
-## 逐字符状态机扫描，只处理"普通"状态的 $：字符串（单/双/三引号，含
-## 转义）与行注释内的 $ 原样保留；$"quoted" 形式（$ 后随引号）与 %Unique
-## 不动；$ 后非标识符字符不动。替换在同一行内完成，行号不变。
+# godot-ai-cli fork patch: 委托入口，供单测与内部调用
 static func _rewrite_dollar_refs(code: String) -> String:
-	# 扫描状态
-	const STATE_NORMAL := 0
-	const STATE_DQUOTE := 1   # "..." 内
-	const STATE_SQUOTE := 2   # '...' 内
-	const STATE_TRIPLE := 3   # """...""" / '''...''' 内
-	const STATE_COMMENT := 4  # # 行注释内
-	var out := ""
-	var state := STATE_NORMAL
-	var triple_quote := ""  # 三引号使用的是哪种引号字符
-	var i := 0
-	var n := code.length()
-	while i < n:
-		var c := code.substr(i, 1)
-		if state == STATE_NORMAL:
-			if c == "#":
-				state = STATE_COMMENT
-				out += c
-				i += 1
-			elif c == "\"" or c == "'":
-				# 三引号优先判定（连吃三个相同引号字符）
-				if i + 2 < n and code.substr(i + 1, 1) == c and code.substr(i + 2, 1) == c:
-					state = STATE_TRIPLE
-					triple_quote = c
-					out += c + c + c
-					i += 3
-				else:
-					state = STATE_DQUOTE if c == "\"" else STATE_SQUOTE
-					out += c
-					i += 1
-			elif c == "$" and i + 1 < n and _is_ident_start(code.substr(i + 1, 1)):
-				# $NodeName 引用：收集 [A-Za-z0-9_/] 组成路径 token 并改写
-				var j := i + 1
-				while j < n and _is_dollar_path_char(code.substr(j, 1)):
-					j += 1
-				out += "__sn(\"" + code.substr(i + 1, j - i - 1) + "\")"
-				i = j
-			else:
-				out += c
-				i += 1
-		elif state == STATE_DQUOTE or state == STATE_SQUOTE:
-			var quote := "\"" if state == STATE_DQUOTE else "'"
-			if c == "\\" and i + 1 < n:
-				# 转义字符对原样保留（\" 不终止字符串）
-				out += c + code.substr(i + 1, 1)
-				i += 2
-			elif c == quote:
-				state = STATE_NORMAL
-				out += c
-				i += 1
-			else:
-				out += c
-				i += 1
-		elif state == STATE_TRIPLE:
-			if c == triple_quote and i + 2 < n and code.substr(i + 1, 1) == c and code.substr(i + 2, 1) == c:
-				state = STATE_NORMAL
-				out += c + c + c
-				i += 3
-			else:
-				out += c
-				i += 1
-		else:  # STATE_COMMENT：原样复制到行尾
-			if c == "\n":
-				state = STATE_NORMAL
-			out += c
-			i += 1
-	return out
-
-
-## 标识符起始字符：[A-Za-z_]
-static func _is_ident_start(c: String) -> bool:
-	return (c >= "A" and c <= "Z") or (c >= "a" and c <= "z") or c == "_"
-
-
-## $ 路径 token 的合法字符：[A-Za-z0-9_/]
-static func _is_dollar_path_char(c: String) -> bool:
-	return _is_ident_start(c) or (c >= "0" and c <= "9") or c == "/"
+	return EvalScript._rewrite_dollar_refs(code)
 
 
 ## Serialize any Godot Variant to a JSON-safe dictionary/array/primitive.

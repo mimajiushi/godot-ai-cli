@@ -20,12 +20,13 @@ HTTP="${HTTP_PORT:-18104}"
 WS="${WS_PORT:-19604}"
 PROJECT="${DEMO_PROJECT:-../demo}"
 SETTINGS="${EDITOR_SETTINGS:-$APPDATA/Godot/editor_settings-4.7.tres}"
-# 全量基线钉值 = ../demo/tests 的 t23 隔离车道 pristine 实测（upstream v4.4.2 /
-# fork plugin 4.4.3），静态重数与 full.json 一致：102 套件 / 3186 条，
-# failed=0、skipped=71、assertions=20263；与 demo/tests/README.md 的 baseline 表同源。
-# 旧 88/2877 与 t11 的 102/3183 均为历史值，套件吸收后必须按最新实测更新。
-EXPECTED_SUITES=102
-EXPECTED_TOTAL=3186
+# 全量基线钉值 = ../demo/tests 的 T4 隔离车道 pristine 实测（upstream v4.6.2 /
+# fork plugin 4.6.3，2026-12-24，Godot 4.7.2 headless）：111 套件 / 3677 条结果行，
+# failed=0、load_errors 空、skipped=72（71 逐用例 skip + instance_placement 1 条 <suite_setup>
+# 汇总行；其 17 个用例在 clean scene 单独 17/17 通过）；与 demo/tests/README.md 的 baseline 表同源。
+# 旧 102/3186（t23/t34）、102/3183（t11）与 88/2877 均为历史值。
+EXPECTED_SUITES=111
+EXPECTED_TOTAL=3677
 
 PASS=0; FAIL=0
 

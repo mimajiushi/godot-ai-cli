@@ -194,7 +194,9 @@ func enableContent(content string) (string, bool) {
 	section := content[headerIdx:sectionEnd]
 
 	if match := enabledArrayPattern.FindStringSubmatch(section); match != nil {
-		if strings.Contains(match[1], `"godot_ai"`) {
+		// 已启用判定同时认上游 v4 / Godot 4.4+ 标准路径项（带闭合引号的完整元素路径），
+		// 避免在已是路径形式的工程里重复追加 "godot_ai" 造成引擎启动重复插件 ERROR。
+		if strings.Contains(match[1], `"godot_ai"`) || strings.Contains(match[1], `"res://addons/godot_ai/plugin.cfg"`) {
 			return content, false // already enabled
 		}
 		// Append godot_ai to the existing array, keeping the other entries.

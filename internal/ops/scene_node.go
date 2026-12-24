@@ -63,6 +63,54 @@ func sceneOps() []OpSpec {
 				pb("discard-changes", "discard_changes", false, "false", "Discard unsaved changes in the tab"),
 			},
 		},
+		{
+			// 上游 v4.6.2 新增：原生立即继承场景（deferred，预算 11s，客户端 30s）。
+			Domain: "scene", Name: "inherit", PluginCommand: "inherit_scene",
+			Summary: "Create a native inherited scene from a base PackedScene path",
+			Timeout: ScenePlacementTimeout, Write: true,
+			ResponseNote: `{"path","base_path","undoable":false,"reason":"Creating a scene file cannot be undone via editor undo"}` +
+				` — deferred reply after the inherited .tscn is saved to disk, verified to inherit directly from base_path,` +
+				` and opened as the active editor tab. On failure AFTER the file was already written to disk, the error envelope's` +
+				` error.data carries "disk_committed": true and "path" (do not blindly retry without checking disk).`,
+			DocNote: "Creates a native inherited scene file (base `PackedScene` set as the immediate base scene) and opens it in the editor. " +
+				"`base_path` must be an existing `res://` `.tscn` file on disk; `path` must be a `res://` path ending in `.tscn` whose parent directory already exists (it does NOT create parent directories). " +
+				"The destination must be brand new: an existing file, an existing directory at that path, or an already-open tab with that path is refused with `INVALID_PARAMS` (`error.data.reason=\"destination_exists\"`) — overwriting an existing scene is never allowed (staged temp write + no-clobber commit). " +
+				"Editor preconditions: not `playing` (`EDITOR_NOT_READY` with `sub_code=\"EDITOR_PLAYING\"`, retryable:false) and not `importing` (`EDITOR_NOT_READY` with `sub_code=\"EDITOR_IMPORTING\"`, retryable:true), no unsaved scene edits in any tab and no unsaved global undo history (`INVALID_PARAMS` with `reason=\"editor_unsaved\"`), and at most one inherit job at a time (`EDITOR_NOT_READY` with `retryable:true`). " +
+				"This is a deferred command: the plugin's deferred budget is `_INHERIT_TIMEOUT_MSEC(10000)+1000 = 11s` and the CLI timeout is `ScenePlacementTimeout` (30s, upstream `timeout=30.0`). " +
+				"`batch execute` cannot run `inherit_scene` (it is in `FORBIDDEN_SUBCOMMANDS`) — call `scene inherit` directly as a standalone command.",
+			Params: []ParamSpec{
+				ps("base-path", "base_path", true, "", "Base scene path (res://...tscn) to inherit from"),
+				ps("path", "path", true, "", "Destination path (res://...tscn) for the inherited scene (must be a new path; existing files/dirs/open tabs are refused)"),
+			},
+		},
+		{
+			// 上游 v4.6.2 新增：实例化已保存场景并按 local/world 空间摆放变换（同步、单 undo action、30s）。
+			Domain: "scene", Name: "instantiate", PluginCommand: "instantiate_scene",
+			Summary: "Instantiate a saved PackedScene into a parent node (or scene placement space) with optional placement transform",
+			Timeout: ScenePlacementTimeout, Write: true,
+			ResponseNote: `{"name","type","path","parent_path","undoable":true,"scene_path"}` +
+				` — path and parent_path are scene-root-relative paths of the placed instance and its parent, type is its class,` +
+				` scene_path is the source .tscn path, undoable:true means the whole placement is ONE editor UndoRedo action.`,
+			DocNote: "Synchronously instantiates a saved `res://` `.tscn` scene (with `PackedScene.GEN_EDIT_STATE_INSTANCE` so it stays a scene instance) into the edited scene and commits it as ONE undoable editor action. " +
+				"`scene_path` must point to an existing `.tscn` file; dependency pre-scan rejects missing dependencies (`RESOURCE_NOT_FOUND`) and scene dependency cycles including self-instancing (`VALUE_OUT_OF_RANGE`). " +
+				"`parent_path` is relative to the edited scene root (empty/omitted = scene root), must resolve inside the edited scene, be writable, and have only scene-owned ancestors below the root (`owner != null`). " +
+				"`scene_file` is ONLY an expected-scene guard: when non-empty it must equal the active edited scene's `scene_file_path`, otherwise the call fails with `EDITED_SCENE_MISMATCH` — it does NOT place into an unopened or different scene file on disk (use `scene open` first to switch scenes). " +
+				"`space` is `local` (default, sent on the wire when not overridden) or `world` (`global` is rejected with `VALUE_OUT_OF_RANGE`). " +
+				"Transform fields (`position`, `rotation_degrees`, `scale`) MUST be JSON objects with numeric coordinates, NOT arrays: `position`/`scale` take `{\"x\":..,\"y\":..}` (exactly 2 keys) for a Node2D root or `{\"x\":..,\"y\":..,\"z\":..}` (exactly 3 keys) for a Node3D root; `rotation_degrees` takes `{\"x\":..,\"y\":..,\"z\":..}` (Vector3 degrees) for a Node3D root, or a single JSON number in degrees for a Node2D root (arrays `[x,y,z]` are always rejected with `WRONG_TYPE`). " +
+				"Passing transform fields requires a Node2D or Node3D scene root, non-zero 2D scale axes and a non-singular finite transform. Placement properties are set detached before attaching so they land on the instance root without creating bogus pre-attachment property overrides. " +
+				"Timeout is `ScenePlacementTimeout` (30s, upstream `timeout=30.0`); if a call times out, inspect `parent_path` before retrying because placement may already have committed. " +
+				"`batch execute` cannot run `instantiate_scene` (`FORBIDDEN_SUBCOMMANDS`: scene placement owns one editor undo action) — call `scene instantiate` standalone. Example: `--scene-path res://props/crate.tscn --position '{\"x\":1,\"y\":0,\"z\":2}' --rotation-degrees '{\"x\":0,\"y\":45,\"z\":0}'`.",
+			Params: []ParamSpec{
+				ps("scene-path", "scene_path", true, "", "Saved .tscn resource path (res://...) to instantiate"),
+				ps("parent-path", "parent_path", false, "", "Parent node path inside the edited scene (empty = scene root; must be owned by a saved scene)"),
+				ps("name", "name", false, "", "Node name override for the placed instance (default from scene root name)"),
+				ps("scene-file", "scene_file", false, "", "Optional expected edited-scene file guard (must match the active scene's scene_file_path or fail EDITED_SCENE_MISMATCH; does not place into unopened files)"),
+				ps("space", "space", false, "local", "Placement transform space: local | world (NOT 'global')"),
+				pj("position", "position", false, `Optional position placement value: JSON object {"x":..,"y":..} for Node2D root or {"x":..,"y":..,"z":..} for Node3D root (arrays [x,y,z] are rejected)`),
+				pj("rotation-degrees", "rotation_degrees", false, `Optional rotation in degrees: JSON object {"x":..,"y":..,"z":..} for Node3D root, or a single JSON number for Node2D root (arrays rejected; Node3D requires the object form)`),
+				pj("scale", "scale", false, `Optional scale as JSON object {"x":..,"y":..} for Node2D root or {"x":..,"y":..,"z":..} for Node3D root (arrays rejected; non-zero axes)`),
+			},
+		},
 	}
 }
 

@@ -32,7 +32,16 @@ func newDomainCommands() []*cobra.Command {
 		parent := &cobra.Command{
 			Use:   domain,
 			Short: ops.DomainSummary(domain),
-			Args:  cobra.NoArgs,
+			// 域父命令显式提供 RunE：裸 `<domain>`（0 个位置参数）打印帮助并正常退出 0；
+			// 带未匹配子命令名进入本 RunE（args 非空）时返回 unknown command 错误，
+			// 交由根 execute() 统一包装为 USAGE_ERROR JSON + exit 1（避免 Cobra 对非 Runnable
+			// 命令提前返回 flag.ErrHelp 造成拼错子命令却退出 0 假成功）。
+			RunE: func(cmd *cobra.Command, args []string) error {
+				if len(args) == 0 {
+					return cmd.Help()
+				}
+				return fmt.Errorf("unknown command %q for %q", args[0], cmd.CommandPath())
+			},
 		}
 		// The flag is bound here so it exists; leaves read it back through
 		// cmd.Flags() during daemon port resolution (daemon_state.go).
@@ -475,6 +484,40 @@ func collectParams(cmd *cobra.Command, op ops.OpSpec) (map[string]any, error) {
 			return nil, fmt.Errorf("--%s: %v", p.Flag, err)
 		}
 		params[p.Param] = value
+	}
+	// game input-key 条件必填与 unicode 规范化（上游 v4.6.2 同步）：
+	// 在 op.Params 标志循环之后、WrapOp 包装之前执行，因此已合并 --params-file、
+	// --params 基值与显式 typed flags，--params 给出的 key/unicode 同样参与判定。
+	// 字符串 unicode 若是十进制整数字符串则转成 int codepoint 上线；非数字字符串
+	// （如 "中"、"A"）保留原字符串交给插件 _resolve_unicode_param 做单字符解析；
+	// 经 --params 传入的 JSON 数值保持 float64 原样不转成字符串。
+	// 条件必填与插件 _build_key_event 对齐：key 为空时必须存在非空字符串或数值 > 0
+	// 的 unicode，否则直接在 CLI 报错（不发到 daemon，经 RunE 包成 INVALID_PARAMS）。
+	if op.Domain == "game" && op.Name == "input-key" {
+		if raw, ok := params["unicode"]; ok {
+			if s, isStr := raw.(string); isStr {
+				if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+					params["unicode"] = n
+				}
+			}
+		}
+		keyName, _ := params["key"].(string)
+		hasUnicode := false
+		switch u := params["unicode"].(type) {
+		case string:
+			hasUnicode = u != ""
+		case int:
+			hasUnicode = u > 0
+		case int64:
+			hasUnicode = u > 0
+		case float64:
+			hasUnicode = u > 0
+		case float32:
+			hasUnicode = u > 0
+		}
+		if keyName == "" && !hasUnicode {
+			return nil, fmt.Errorf("game input-key needs --key or a non-zero --unicode (unicode accepts a single character or integer codepoint)")
+		}
 	}
 	for _, p := range op.Params {
 		if p.Required {

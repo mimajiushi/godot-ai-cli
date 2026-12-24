@@ -37,6 +37,15 @@ const (
 	// RecordTimeout mirrors RECORD_FRAMES_TIMEOUT_SEC plus margin: frame-aligned
 	// burst capture takes one readback per game frame.
 	RecordTimeout = 75 * time.Second
+	// ScenePlacementTimeout 对应上游 scene inherit / instantiate 的客户端 30s 预算（timeout=30.0）；
+	// inherit 的插件 deferred 预算为 _INHERIT_TIMEOUT_MSEC(10s)+1s=11s，instantiate 为同步放置、
+	// 复杂场景可能超过默认 8s，故统一给 30s 让插件自身的超时/结果信封先回来。
+	ScenePlacementTimeout = 30 * time.Second
+	// BulkBakeTimeout 对应上游 MultiMesh 批量写入与 CSG 烘焙的客户端预算：
+	// 上游 MULTIMESH_PLUGIN_TIMEOUT_MS=30000 与 CSG_BAKE_PLUGIN_TIMEOUT_MS=30000
+	// 加 2s 余量（上游 MULTIMESH_TIMEOUT_SEC / CSG_BAKE_TIMEOUT_SEC = 32s）；
+	// 插件 deferred 预算均为 30s，Go 取 32s 确保插件自身的超时/结果信封先回来。
+	BulkBakeTimeout = 32 * time.Second
 )
 
 // Param kinds accepted by ParamSpec.Kind.

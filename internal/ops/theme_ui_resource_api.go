@@ -113,7 +113,7 @@ func themeOps() []OpSpec {
 			Params: []ParamSpec{
 				ps("path", "path", true, "", "Scene path of the Control node"),
 				ps("slot", "slot", true, "", "Theme stylebox slot, e.g. panel/normal/pressed"),
-				pj("patch", "patch", true, `StyleBoxFlat property patch, e.g. {"bg_color":..,"corner_radius_top_left":..} (unknown keys rejected)`),
+				pj("patch", "patch", true, `StyleBoxFlat property patch, e.g. {"corners":{"top_left":0},"anti_aliasing":false} (valid keys: bg_color, border_color, border, corners, margins, shadow, anti_aliasing; corners/margins are nested objects; unknown keys rejected)`),
 				pb("fresh", "fresh", false, "false", "Start from a blank StyleBoxFlat instead of the slot's current stylebox"),
 			},
 			ResponseNote: `{"path","slot","stylebox_class","overrode_existing","fresh","undoable"}`,
@@ -421,6 +421,47 @@ func resourceOps() []OpSpec {
 				ps("resource", "resource", true, "", "res:// path of the SpriteFrames .tres"),
 				ps("animation-a", "animation_a", true, "", "First animation name"),
 				ps("animation-b", "animation_b", true, "", "Second animation name"),
+			},
+		},
+		{
+			// 上游 v4.6.2 新增：跨帧准备 MultiMesh 实例缓冲（deferred 30s，客户端 32s）。
+			Domain: "resource", Name: "multimesh-set-instances", PluginCommand: "multimesh_set_instances",
+			Summary: "Set instances of a MultiMeshInstance3D's MultiMesh from bulk rows (up to 4096)",
+			Timeout: BulkBakeTimeout, Write: true,
+			ResponseNote: `{"path","instance_count","use_colors","use_custom_data","changed","undoable"}` +
+				` — deferred reply after the cross-frame buffer build commits. instance_count is len(instances); use_colors/use_custom_data are the flags of the new MultiMesh; changed reports whether any buffer/setting actually differed (undoable equals changed; false when an identical buffer is rewritten).`,
+			DocNote: "Replaces the target `MultiMeshInstance3D.multimesh` with a freshly built `TRANSFORM_3D` MultiMesh from `--instances` rows, built across editor frames (4ms frame budget) under a 30s plugin deferred budget (`BulkBakeTimeout` 32s on the CLI, matching upstream `MULTIMESH_TIMEOUT_SEC=32`). " +
+				"`instances` is a JSON array of 0..4096 rows (`MAX_INSTANCES=4096`; >4096 → `VALUE_OUT_OF_RANGE`). Each row is an object where `transform` is REQUIRED and ONLY the keys `transform`, `color`, `custom_data` are allowed (any other key fails `INVALID_PARAMS` with `error.data.row` and `error.data.field`). " +
+				"`transform` shapes (via `parse_transform3d`): `{\"position\":[x,y,z],\"rotation_degrees\":[rx,ry,rz],\"scale\":[sx,sy,sz]}` (position accepts {\"x\":..,\"y\":..,\"z\":..} too; `rotation` in radians is an alternative to `rotation_degrees`), OR `{\"basis\":...,\"origin\":[x,y,z]}` — must be finite and fit float32. " +
+				"`color` accepts `\"#rrggbb\"`/color string, `{\"r\":..,\"g\":..,\"b\":..,\"a\"?:..}`, `[r,g,b]` or `[r,g,b,a]`; `custom_data` must be exactly 4 finite numbers `[r,g,b,a]` (raw shader floats, NOT normalized to 0..1). " +
+				"Channel rules (automatic from row keys, scanned across ALL rows): `use_colors` is set true iff AT LEAST ONE row has a `color` key, and `use_custom_data` true iff AT LEAST ONE row has a `custom_data` key. Rows missing a channel that is enabled get default white `(1,1,1,1)` for `color` or zero `(0,0,0,0)` for `custom_data`. Because the candidate MultiMesh is new, omitting `color` on every row turns `use_colors` back to false even if the old MultiMesh had it enabled. " +
+				"Mesh source: `--mesh-path` (`res://` Mesh file) and `--mesh-node-path` (`MeshInstance3D` node path to copy its mesh from) are mutually exclusive (both non-empty → `INVALID_PARAMS`); omit both to keep the existing MultiMesh's mesh. If the resulting mesh is null while `instances` is non-empty, fails `MISSING_REQUIRED_PARAM`. Empty `instances:[]` is allowed and clears instances. " +
+				"Existing MultiMesh constraints: `instance_count` must be ≤ 4096, scripted MultiMeshes are refused (`WRONG_TYPE`, editing would discard the script), and a populated 2D MultiMesh (`TRANSFORM_2D` with instances) is refused. Preserves `custom_aabb`, `physics_interpolation_quality`, `visible_instance_count` (clamped to count; reset to -1 when count becomes 0), `resource_name`, `resource_local_to_scene` and metadata. " +
+				"`scene_file` is an expected edited-scene guard (`EDITED_SCENE_MISMATCH` if non-empty and != active `scene_file_path`); target must be scene-owned/writable; refuses `playing`/`importing` and any scene/tab switch or concurrent edit during the job (`EDITED_SCENE_MISMATCH`). " +
+				"`batch execute` CANNOT run `multimesh_set_instances` (in `FORBIDDEN_SUBCOMMANDS` because buffer preparation spans frames and its deferred reply has no completion channel inside a batch) — call `resource multimesh-set-instances` directly.",
+			Params: []ParamSpec{
+				ps("path", "path", true, "", "Scene path of the target MultiMeshInstance3D"),
+				pj("instances", "instances", true, `JSON array of 0..4096 instance rows (MAX_INSTANCES=4096): [{"transform":{"position":[x,y,z],"rotation_degrees":[rx,ry,rz],"scale":[sx,sy,sz]} (or {"basis":...,"origin":...}), "color":"#rrggbb" | {"r":..,"g":..,"b":..,"a":..} | [r,g,b] | [r,g,b,a], "custom_data":[r,g,b,a]}] (transform required per row; only transform/color/custom_data keys allowed)`),
+				ps("mesh-path", "mesh_path", false, "", "Optional res:// Mesh resource path to set (mutually exclusive with --mesh-node-path)"),
+				ps("mesh-node-path", "mesh_node_path", false, "", "Optional MeshInstance3D node path to copy mesh from (mutually exclusive with --mesh-path)"),
+				ps("scene-file", "scene_file", false, "", "Optional expected edited-scene file guard (must match active scene's scene_file_path or fail EDITED_SCENE_MISMATCH)"),
+			},
+		},
+		{
+			// 上游 v4.6.2 新增：读取 MeshInstance3D 的 ArrayMesh surface format 位与通道（只读分页）。
+			Domain: "resource", Name: "mesh-surface-formats", PluginCommand: "mesh_surface_formats",
+			Summary: "Inspect ArrayMesh surface format bitmasks and enabled vertex channels",
+			Timeout: DefaultTimeout, Write: false,
+			ResponseNote: `{"node_path","surface_count","surfaces":[{"index","primitive","format","channels"}],"next_offset"}` +
+				` — surface_count is the total number of surfaces; surfaces holds the requested page with format bitmask and channels (names from vertex, normal, tangent, color, uv, uv2, custom0..custom3, bones, weights, index whose format bit is set); next_offset is the next page offset or null on the last page.`,
+			DocNote: "`node_path` must resolve to a node inside the edited scene (`McpScenePath.from_node` non-empty — nodes outside the scene root are rejected `NODE_NOT_FOUND`) that is a `MeshInstance3D` with an `ArrayMesh` (`WRONG_TYPE` otherwise). " +
+				"`scene_file` is an optional expected-scene guard (must match the edited scene's `scene_file_path` or fails `EDITED_SCENE_MISMATCH`). " +
+				"`offset` must be ≥ 0 (default 0, omitted from the wire unless explicitly set via flag or `--params`) and `limit` must be 1..32 (default 16, sent at default; plugin default is also 16); non-whole values fail `WRONG_TYPE`, out-of-range values fail `VALUE_OUT_OF_RANGE`.",
+			Params: []ParamSpec{
+				ps("node-path", "node_path", true, "", "Scene path of the MeshInstance3D (must own an ArrayMesh) inside the edited scene"),
+				ps("scene-file", "scene_file", false, "", "Optional expected edited-scene file guard"),
+				pi("offset", "offset", false, "0", "Surface pagination offset (>= 0)"),
+				pi("limit", "limit", false, "16", "Surfaces per page (1..32, default 16)"),
 			},
 		},
 	}

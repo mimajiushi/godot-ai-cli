@@ -61,8 +61,9 @@ func TestUpstreamV441CommandMappings(t *testing.T) {
 			t.Errorf("%s 的 wire 命令 = %q，want %q", key, op.PluginCommand, command)
 		}
 	}
-	if got := len(ops.All()); got != 217 {
-		t.Errorf("ops 总数 = %d，want 217", got)
+	// 本文件保留 v4.4.1 时期的 31 个映射断言；上游 v4.6.2 同步新增 18 个 op 后总数由 217 升至 235。
+	if got := len(ops.All()); got != 235 {
+		t.Errorf("ops 总数 = %d，want 235", got)
 	}
 	if got := len(ops.InternalOnly); got != 3 {
 		t.Errorf("InternalOnly = %d，want 3（本轮不得新增）", got)

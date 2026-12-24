@@ -189,6 +189,27 @@ func csgOps() []OpSpec {
 			},
 		},
 		{
+			Domain: "csg", Name: "bake-mesh", PluginCommand: "csg_bake_mesh",
+			Summary: "Bake a root CSGShape3D's evaluated geometry into a new ArrayMesh resource file",
+			Timeout: BulkBakeTimeout, Write: true,
+			ResponseNote: `{"resource_path","path","surface_count","material_override_applied","overwritten":false,"undoable":false,"reason","cleanup":{"rm":[resource_path]}}` +
+				` — resource_path is the saved .tres/.res file path while path is the CSG ROOT NODE's scene path (do not confuse them); surface_count is the number of surfaces written to the deep-copied ArrayMesh; material_override_applied reports whether --apply-material-override was applied.`,
+			DocNote: "Bakes a root `CSGShape3D` (`shape.bake_static_mesh()`, in local coordinates, then deep-duplicated with its embedded resources) into a NEW `ArrayMesh` resource on disk via `McpResourceIO.save_to_disk(overwrite=false)`. " +
+				"`path` must resolve inside the edited scene to a `CSGShape3D` whose `is_root_shape()` is true — nested CSG child shapes are refused (`INVALID_PARAMS` with `error.data.root_path` naming the containing root to bake instead). " +
+				"`resource_path` is REQUIRED and must be a `res://` path ending in `.tres` or `.res` (case-insensitive extension — `.mesh` is rejected with `VALUE_OUT_OF_RANGE`; there is no `.mesh` support here). " +
+				"OVERWRITE RULE: `resource_path` must NOT already exist — if a file or directory already exists at `resource_path`, the call fails with `INVALID_PARAMS` (\"Choose a new resource_path; ... already exists\"); there is NO `overwrite` parameter and overwrite is re-checked right before commit. " +
+				"`apply_material_override` (optional bool, omitted when flag not passed, default false): when true, the root shape's `material_override` (deep-copied if built-in/local, else shared reference) is applied uniformly to EVERY surface of the output ArrayMesh; when false, the evaluated CSG surface materials are kept. If the CSG root evaluates to 0 surfaces → `VALUE_OUT_OF_RANGE`. " +
+				"Readiness: refuses filesystem scanning/importing (`EDITOR_NOT_READY` with `sub_code=\"EDITOR_IMPORTING\"`, retryable:true) and playing (`EDITOR_NOT_READY` with `sub_code=\"EDITOR_PLAYING\"`, retryable:false), and any scene/tab change or concurrent CSG mutation during baking (`EDITED_SCENE_MISMATCH`). " +
+				"Deferred across a frame boundary with a 30s plugin budget (`_BAKE_DEFERRED_TIMEOUT_MS=30000`); CLI timeout is `BulkBakeTimeout` (32s = 30s + 2s, upstream `CSG_BAKE_TIMEOUT_SEC`). " +
+				"`batch execute` CANNOT run `csg_bake_mesh` (it is in `FORBIDDEN_SUBCOMMANDS` because it waits for a frame and has no completion channel inside a batch) — call `csg bake-mesh` directly. If a failure reports `error.data.disk_committed: true`, the file was already written — clean it up via the returned/hinted path instead of retrying.",
+			Params: []ParamSpec{
+				ps("path", "path", true, "", "Scene path of the root CSGShape3D to bake (must be a root shape, not nested CSG child)"),
+				ps("resource-path", "resource_path", true, "", "Destination res:// .tres or .res resource path for the baked ArrayMesh (must be a NEW path; refuses overwrite when a file/dir already exists, no overwrite flag)"),
+				ps("scene-file", "scene_file", false, "", "Optional scene file path context (expected edited scene guard)"),
+				pb("apply-material-override", "apply_material_override", false, "", "Bake material overrides from CSG children (omitted when not passed)"),
+			},
+		},
+		{
 			Domain: "csg", Name: "set-operation", PluginCommand: "csg_set_operation",
 			Summary: "Change a CSG node's boolean operation",
 			Timeout: DefaultTimeout, Write: true,

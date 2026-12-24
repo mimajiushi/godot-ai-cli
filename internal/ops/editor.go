@@ -38,8 +38,18 @@ func editorOps() []OpSpec {
   output. --full-res sends max_resolution=0 to remove the requested longest-edge
   pixel cap; the inline PNG may still be downscaled to fit the MCP/SSE byte budget.
   For source=cinematic, --save-to writes the full render to a res:// PNG before
-  preview scaling.`,
-			DocNote: "`--source game` without a running game fails CLI-side with `GAME_NOT_RUNNING` — start it via `project run` first. Pixel-art games need `--full-res` to eyeball frames: the 640 default shrinks a 32px sprite to ~21 screen pixels under a 2x camera.",
+  preview scaling. When --render-mode is passed the data also carries "render_mode";
+  when --show-grid or --show-gizmos is passed (even =false) data carries
+  "viewport_overlays" = {"show_grid","show_gizmos","global_grid_enabled"} with the
+  effective values used for the capture (the overrides only touch camera cull_mask
+  temporarily and are restored after the frame is drawn); when --orthographic-view
+  is passed data carries "orthographic_view" and "orthographic_size" (plus
+  view_target/aabb_center/aabb_size).`,
+			DocNote: "`--source game` without a running game fails CLI-side with `GAME_NOT_RUNNING` — start it via `project run` first. Pixel-art games need `--full-res` to eyeball frames: the 640 default shrinks a 32px sprite to ~21 screen pixels under a 2x camera. " +
+				"v4.6.2 viewport flags (all require `--source viewport` and `coverage=false`): " +
+				"`--render-mode` (`normal` | `unshaded`, wire `render_mode`) temporarily sets the 3D SubViewport `debug_draw` to `DEBUG_DRAW_DISABLED` or `DEBUG_DRAW_UNSHADED` only for the capture and restores the previous `debug_draw` immediately afterwards. " +
+				"`--show-grid` / `--show-gizmos` (wire `show_grid` / `show_gizmos`) are tri-state booleans: omitted flag = key not sent = keep current viewport overlay setting; explicit `--show-grid=false` (or `--show-grid false`) sends bool `false`. Passing EITHER flag (even `=false`) requires `source='viewport'` and `coverage=false`, is refused during Camera Preview or Cinematic Preview (`EDITOR_NOT_READY` with `sub_code=\"EDITOR_VIEWPORT_UNAVAILABLE\"`), and temporarily overrides only the editor camera's `cull_mask` grid/gizmos layers via `_viewport_overlay_mask` (`RenderingServer.camera_set_cull_mask`) for the forced draw — `cull_mask` is restored right after capture and the editor's View menu check items are NEVER persisted/changed. `--show-grid=true` additionally requires the global 3D grid (`global_grid_enabled`) enabled in the main 3D toolbar (check with `editor viewport-overlays` first), else fails `EDITOR_NOT_READY` with `sub_code=\"EDITOR_VIEWPORT_UNAVAILABLE\"` and a hint. " +
+				"`--orthographic-view` (wire `orthographic_view`): `top | bottom | front | back | left | right | custom`. Requires `source='viewport'`, `coverage=false`, NO `fov` in params (`--fov` must not be given at all, even via `--params`), and a non-empty `--view-target` (Node3D paths inside the edited scene). Named views (`top`..`right`) forbid `elevation` and `azimuth` keys; `orthographic_view='custom'` requires BOTH `--elevation` (finite degrees in `-90..90`) and `--azimuth` (finite degrees, wrapped modulo 360). Also refused in Camera/Cinematic preview.",
 			Params: []ParamSpec{
 				ps("source", "source", false, "viewport", "viewport | viewport_2d | cinematic | game"),
 				pi("max-resolution", "max_resolution", false, "640", "Requested longest-edge pixel cap (0 = no requested cap; inline PNG may still be downscaled to fit the MCP/SSE byte budget; --full-res sends 0)"),
@@ -54,6 +64,10 @@ func editorOps() []OpSpec {
 				pi("height", "height", false, "", "Cinematic render height, 1..4096; supply together with --width"),
 				ps("save-to", "save_to", false, "", "Cinematic only: save the full render to this res:// PNG path"),
 				pb("overwrite", "overwrite", false, "false", "Replace an existing --save-to PNG"),
+				ps("render-mode", "render_mode", false, "", "Viewport render mode for screenshot: normal | unshaded (requires --source viewport and no --coverage)"),
+				ps("orthographic-view", "orthographic_view", false, "", "Orthographic camera view: top | bottom | front | back | left | right | custom (requires --source viewport, --view-target, coverage=false and no --fov; named views forbid --elevation/--azimuth; custom requires both)"),
+				pb("show-grid", "show_grid", false, "", "Override 3D viewport grid visibility in the capture (true/false; omitted = keep current; requires --source viewport, no --coverage, and --show-grid=true needs the global 3D grid enabled in the 3D toolbar)"),
+				pb("show-gizmos", "show_gizmos", false, "", "Override 3D viewport gizmos visibility in the capture (true/false; omitted = keep current; requires --source viewport and no --coverage; cannot be used in Camera/Cinematic preview)"),
 			},
 			CLIFlags: []CLIFlagSpec{
 				cls("out", "", "save the captured image to this file and omit image_base64 from the output"),
@@ -84,6 +98,17 @@ func editorOps() []OpSpec {
 			Domain: "editor", Name: "quit", PluginCommand: "quit_editor",
 			Summary: "Ask the connected editor to quit gracefully",
 			Timeout: DefaultTimeout,
+		},
+		{
+			// 上游 v4.6.2 新增：读取当前 3D 视口的 View 菜单覆盖开关状态（只读、忽略参数）。
+			Domain: "editor", Name: "viewport-overlays", PluginCommand: "get_viewport_overlays",
+			Summary: "Read current 3D viewport overlay toggle states (grid, gizmos, global grid)",
+			Timeout: DefaultTimeout, Write: false,
+			ResponseNote: `{"show_grid": bool, "show_gizmos": bool, "global_grid_enabled": bool}` +
+				` — booleans read from the native 3D viewport/editor menu check items: show_grid (view grid lines), show_gizmos (gizmos), global_grid_enabled (main toolbar global 3D grid). ` +
+				`On failure returns an error envelope with code EDITOR_NOT_READY and error.data.sub_code="EDITOR_VIEWPORT_UNAVAILABLE" (retryable:false).`,
+			DocNote: "Takes NO parameters (`get_viewport_overlays(_params)` ignores any params passed via `--params`). Reads `show_grid`, `show_gizmos` and `global_grid_enabled` by matching the native View menu check items' `Shortcut` resources (`spatial_editor/view_grid_lines`, `spatial_editor/view_gizmos`, `spatial_editor/view_grid`), so labels/translations and custom keybindings do not confuse it; if any of the 3 controls or the 3D viewport ancestor is missing it returns `EDITOR_NOT_READY` with `error.data.sub_code = \"EDITOR_VIEWPORT_UNAVAILABLE\"` and `retryable: false`. " +
+				"Use it before `editor screenshot --show-grid=true` to verify `global_grid_enabled` is true (the screenshot override only touches camera `cull_mask` temporarily and never changes these toggles). Read-only (`Write: false`), synchronous.",
 		},
 		{
 			Domain: "editor", Name: "record", PluginCommand: "game_command", WrapOp: "record_frames",
@@ -144,7 +169,7 @@ func editorOps() []OpSpec {
 				clb("code-stdin", "false", "read the GDScript source from stdin instead of --code (a terminal stdin is an error, never a hang)"),
 				cls("code-b64", "", "base64-encoded GDScript source: fallback for shells/pipelines that cannot carry quotes"),
 			},
-			DocNote: "Example: `editor eval --code 'print($Player.position)' --echo-prints` → `{\"result\":null,\"source\":\"game\",\"prints\":[\"(144, 136)\\n\"]}` — no follow-up `logs read` needed.\nEval code constraints: the code becomes the body of a generated function. GDScript's inline suite after a colon extends to the END OF THE LINE: `for i in range(5): k += 1; return k` COMPILES but the `return` runs INSIDE the loop (result 1, not 5) — single-line --code with a loop/branch silently misbehaves instead of erroring (verified Godot 4.7.2). Keep compound bodies on their own lines: write multi-line snippets to a file and pass --code-file (or --code-stdin / --code-b64). A genuine parse error returns `EVAL_COMPILE_ERROR`; the game auto-resumes from the debugger break it caused (manual recovery: `project continue`).\nQuoting: prefer `--code-file` (or `--code-stdin`) whenever the snippet contains double quotes — Windows PowerShell 5.1 strips them from native-program arguments, and the failure surfaces only as a parse error on a snippet you never wrote. base64 (`--code-b64`) is the fallback for pipelines that cannot carry a file.",
+			DocNote: "Example: `editor eval --code 'print($Player.position)' --echo-prints` → `{\"result\":null,\"source\":\"game\",\"prints\":[\"(144, 136)\\n\"]}` — no follow-up `logs read` needed.\nEval code constraints: the code becomes the body of a generated function. GDScript's inline suite after a colon extends to the END OF THE LINE: `for i in range(5): k += 1; return k` COMPILES but the `return` runs INSIDE the loop (result 1, not 5) — single-line --code with a loop/branch silently misbehaves instead of erroring (verified Godot 4.7.2). Keep compound bodies on their own lines: write multi-line snippets to a file and pass --code-file (or --code-stdin / --code-b64). Parse errors are caught by editor-side pre-compilation (EvalCompileProbe over the exact EvalScript wrapper) before code is sent to the game, so they return EVAL_COMPILE_ERROR immediately with data.code_echo, data.parse_errors, data.hint and data.game_status WITHOUT breaking or interrupting the running game (no project continue needed for pre-compiled syntax errors); runtime errors still use the fork break-recovery path (auto-continue, manual fallback project continue). --syntax-only checks compilation in the editor process without a running game.\nQuoting: prefer `--code-file` (or `--code-stdin`) whenever the snippet contains double quotes — Windows PowerShell 5.1 strips them from native-program arguments, and the failure surfaces only as a parse error on a snippet you never wrote. base64 (`--code-b64`) is the fallback for pipelines that cannot carry a file.",
 		},
 	}
 }

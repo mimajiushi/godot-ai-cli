@@ -351,6 +351,43 @@ func animationOps() []OpSpec {
 				ps("player-path", "player_path", true, "", "AnimationPlayer or AnimationTree node path"),
 			},
 		},
+		{
+			// 上游 v4.6.2 新增：浮点属性/分量的贝塞尔曲线轨道（Animation.TYPE_BEZIER）。
+			Domain: "animation", Name: "add-bezier-track", PluginCommand: "animation_add_bezier_track",
+			Summary: "Add a Bezier curve track targeting a float property or component to an animation",
+			Timeout: DefaultTimeout, Write: true,
+			ResponseNote: `{"player_path","animation_name","track_path","track_type":"bezier","keyframe_count","undoable":true}`,
+			DocNote: "Adds a `TYPE_BEZIER` track to an existing animation on an `AnimationPlayer` (undoable via editor undo). " +
+				"`track_path` is relative to `AnimationPlayer.root_node` (must NOT start with `/`), formatted `Node:property` (optionally `:component` or resource subpaths, e.g. `Door:rotation_degrees:y` or `Node3D:position:x`), and must resolve to a writable **float** property or component on a node inside the edited scene — `Node:position` alone resolves to a Vector3 and is rejected (`WRONG_TYPE`), use `:x`/`:y`/`:z` components for vectors or float properties such as `Node:rotation` on 2D. " +
+				"`keyframes` must be a non-empty JSON array of objects; each object allows ONLY these keys (any other key → `VALUE_OUT_OF_RANGE`): " +
+				"`time` (required finite number ≥ 0), `value` (required finite number), `in_handle` (optional `[seconds, value_offset]` two-number array with `seconds <= 0`, default `[0,0]`), `out_handle` (optional `[seconds, value_offset]` two-number array with `seconds >= 0`, default `[0,0]`). " +
+				"Handles are relative offsets to the key point and must fit real_t precision; keys are sorted by `time` before insertion and times colliding at stored precision are refused. If a Bezier track already targets that path/target, fails `INVALID_PARAMS`.",
+			Params: []ParamSpec{
+				ps("player-path", "player_path", true, "", "AnimationPlayer node path"),
+				ps("animation-name", "animation_name", true, "", "Animation name (library-qualified or plain)"),
+				ps("track-path", "track_path", true, "", "Property track path relative to AnimationPlayer.root_node resolving to a float property/component, e.g. \"Node3D:position:x\" or \"Door:rotation_degrees:y\" (not bare Vector3 properties like position)"),
+				pj("keyframes", "keyframes", true, `Non-empty JSON array of bezier keyframes: [{"time": >=0 number, "value": number, "in_handle": [seconds<=0, value_offset], "out_handle": [seconds>=0, value_offset]}] (only time/value/in_handle/out_handle keys allowed; in_handle/out_handle default [0,0])`),
+			},
+		},
+		{
+			// 上游 v4.6.2 新增：AudioStreamPlayer/2D/3D 音频轨道（Animation.TYPE_AUDIO）。
+			Domain: "animation", Name: "add-audio-track", PluginCommand: "animation_add_audio_track",
+			Summary: "Add an audio track for an AudioStreamPlayer node with stream keyframes to an animation",
+			Timeout: DefaultTimeout, Write: true,
+			ResponseNote: `{"player_path","animation_name","target_node_path","keyframe_count","undoable":true}` +
+				` — target_node_path in the response is the computed track path (relative to AnimationPlayer.root_node).`,
+			DocNote: "Adds a `TYPE_AUDIO` track to an existing animation on an `AnimationPlayer` (undoable via editor undo). " +
+				"`target_node_path` is a non-empty RELATIVE node path resolved against `AnimationPlayer.root_node` (NOT the scene root unless `root_node` is the scene root): it must NOT be an absolute path (`/...`) and must NOT contain `:`, and `root_node.get_node(target_node_path)` must land on an `AudioStreamPlayer`, `AudioStreamPlayer2D` or `AudioStreamPlayer3D` inside the edited scene. " +
+				"`AnimationPlayer.root_node` itself must resolve inside the edited scene. " +
+				"`keyframes` must be a non-empty JSON array of objects with: `time` (required finite number ≥ 0), `stream_path` (required `res://` path to an existing imported `AudioStream` file in EditorFileSystem — no subresource `::` path; class must inherit `AudioStream`), `start_offset` (optional finite number ≥ 0 seconds, default 0.0) and `end_offset` (optional finite number ≥ 0 seconds, default 0.0). " +
+				"Keys are sorted by `time`; colliding times at float32 storage precision are refused (`INVALID_PARAMS`), and all `time`/`start_offset`/`end_offset` values must fit float32 precision. Fails with `INVALID_PARAMS` if the animation already has an audio track for that target node.",
+			Params: []ParamSpec{
+				ps("player-path", "player_path", true, "", "AnimationPlayer node path"),
+				ps("animation-name", "animation_name", true, "", "Animation name"),
+				ps("target-node-path", "target_node_path", true, "", "Target AudioStreamPlayer/2D/3D relative node path from AnimationPlayer.root_node (no leading '/', no ':', must resolve inside edited scene)"),
+				pj("keyframes", "keyframes", true, `Non-empty JSON array of audio keyframes: [{"time": >=0 number (required), "stream_path": "res://... imported AudioStream" (required), "start_offset": >=0 seconds (default 0.0), "end_offset": >=0 seconds (default 0.0)}] (no volume key; sorted by time; times must not collide)`),
+			},
+		},
 	}
 }
 
@@ -450,6 +487,22 @@ func materialOps() []OpSpec {
 				ps("path", "path", false, "", "Material res:// path to mutate"),
 				ps("node-path", "node_path", false, "", "Node to apply the preset to"),
 				pj("overrides", "overrides", false, "JSON object overriding preset properties"),
+			},
+		},
+		{
+			// 上游 v4.6.2 新增：查看 MeshInstance3D 各 surface 的材质槽、覆盖与生效来源（只读）。
+			Domain: "material", Name: "inspect-surfaces", PluginCommand: "material_inspect_surfaces",
+			Summary: "Inspect surface materials, overrides, and active material source of a MeshInstance3D",
+			Timeout: DefaultTimeout, Write: false,
+			ResponseNote: `{"node_path","mesh","material_override","material_overlay","surface_count","surfaces"}` +
+				` — each resource entry (mesh, material_override, material_overlay, and per-surface mesh_material/surface_override/active_material) is null when absent or ` +
+				`{"class","resource_name","resource_path","instance_id"}. Each surfaces[i] is {"index","name": string|null (ArrayMesh surface name, null for non-ArrayMesh/empty), "slot":"surface_N", "mesh_material", "surface_override", "active_material", "active_source"} ` +
+				`where active_source is "material_override" | "surface_override" | "mesh" | "none" following slot precedence.`,
+			DocNote: "`node_path` must resolve to a `MeshInstance3D` inside the edited scene (nodes outside the scene root are refused `NODE_NOT_FOUND`; non-MeshInstance3D fails `WRONG_TYPE`). Its `mesh` may be null (`surface_count` is then 0, `mesh` is null, `surfaces` empty); surface names are only read from `ArrayMesh`. " +
+				"`scene_file` is an optional expected-scene guard (must match the edited scene's `scene_file_path` or fails `EDITED_SCENE_MISMATCH`). Pure read — no write gate.",
+			Params: []ParamSpec{
+				ps("node-path", "node_path", true, "", "Scene path of MeshInstance3D whose surface materials to inspect"),
+				ps("scene-file", "scene_file", false, "", "Optional scene file path context (expected edited scene guard)"),
 			},
 		},
 	}

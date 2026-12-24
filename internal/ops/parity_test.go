@@ -162,8 +162,9 @@ func TestTableConventions(t *testing.T) {
 			}
 		}
 	}
-	if got := len(ops.All()); got != 217 {
-		t.Errorf("ops count = %d, want exactly 217; the table gained or lost entries", got)
+	// 上游 v4.6.2 同步后 op 总数从 217 升至 235（新增 17 个独占命令 op + 1 个 game_command type_text op）。
+	if got := len(ops.All()); got != 235 {
+		t.Errorf("ops count = %d, want exactly 235; the table gained or lost entries", got)
 	}
 }
 

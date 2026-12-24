@@ -137,6 +137,50 @@ func audioOps() []OpSpec {
 				pb("overwrite", "overwrite", false, "false", "Replace an existing layout file"),
 			},
 		},
+		{
+			// 上游 v4.6.2 新增：创建新的 AudioStreamInteractive .tres 资源（不覆盖已有文件）。
+			Domain: "audio", Name: "interactive-create", PluginCommand: "audio_interactive_create",
+			Summary: "Create a new AudioStreamInteractive .tres resource from named audio clips",
+			Timeout: DefaultTimeout, Write: true,
+			ResponseNote: `{"resource_path","path","type":"AudioStreamInteractive","initial_clip","clips":[{"name","stream_path"}],"overwritten":false,"undoable":false,"reason","cleanup":{"rm":[path]}}` +
+				` — saved via the shared resource saver (UID embedded, EditorFileSystem updated); resource_path and path both name the .tres file; initial_clip echoes the resolved initial clip name; clips lists saved clip names and stream paths in order.`,
+			DocNote: "Creates a fresh `AudioStreamInteractive` `.tres` and saves it with `overwrite=false` (never overwrites). " +
+				"`path` must end in lowercase `.tres` beneath `res://` (no `::` subresource syntax), its parent directory must ALREADY exist (it is not created for you), and neither `path`, a directory at `path`, nor `path + \".import\"` may already exist (any of them → `VALUE_OUT_OF_RANGE` \"choose a fresh destination\"). " +
+				"`clips` is an ordered JSON array of 1..63 clip objects (`MAX_CLIPS=63`). Each entry allows ONLY the keys `name` and `stream_path` — `_fields_error` rejects every other key with `VALUE_OUT_OF_RANGE`. " +
+				"Each `name` must be non-empty, unique across `clips`, have no leading/trailing whitespace, and contain no commas or control characters (codepoints < 32 or == 127). Each `stream_path` must be an external `res://` file (no `::`) that is already an imported `AudioStream` on disk and in ResourceLoader. " +
+				"`initial_clip` is optional (Default `\"\"` so it is omitted from the wire when `--initial-clip` is not passed): when omitted, the plugin uses the first clip (`clips[0].name`); when supplied it must exactly match one of the clip names (note that explicitly passing `--initial-clip \"\"` sends an empty string which fails validation, so omit the flag rather than passing an empty value).",
+			Params: []ParamSpec{
+				ps("path", "path", true, "", "Fresh destination .tres path beneath res:// (must not already exist; parent directory must exist)"),
+				pj("clips", "clips", true, `Ordered JSON array of 1..63 clip objects: [{"name": "<unique clip name>", "stream_path": "res://..."}] (only name and stream_path keys allowed; names non-empty, unique, trimmed, no commas or control chars; stream_path is an imported AudioStream)`),
+				ps("initial-clip", "initial_clip", false, "", "Optional initial clip name from --clips (default = first clip; omitted when flag not passed)"),
+			},
+		},
+		{
+			Domain: "audio", Name: "interactive-get", PluginCommand: "audio_interactive_get",
+			Summary: "Inspect an AudioStreamInteractive resource on disk",
+			Timeout: DefaultTimeout, Write: false,
+			ResponseNote: `{"path","type":"AudioStreamInteractive","initial_clip","clips":[{"name","stream_path"}]}` +
+				` — clips are in slot order 0..clip_count-1; stream_path is null if a slot has no stream.`,
+			DocNote: "Loads `path` fresh (`CACHE_MODE_IGNORE_DEEP`) and inspects it as an `AudioStreamInteractive`. `path` must be an existing readable `res://` AudioStream file without `::` (`RESOURCE_NOT_FOUND` if missing, `WRONG_TYPE` if it is not an `AudioStreamInteractive`). Read-only, synchronous.",
+			Params: []ParamSpec{
+				ps("path", "path", true, "", "res:// path of the .tres AudioStreamInteractive resource to inspect"),
+			},
+		},
+		{
+			// 上游 v4.6.2 新增：切换到正在 preview 播放的 AudioStreamInteractive 的另一条 clip（运行时预览态，不写盘）。
+			Domain: "audio", Name: "interactive-switch", PluginCommand: "audio_interactive_switch",
+			Summary: "Switch a playing AudioStreamInteractive preview playback to another clip",
+			Timeout: DefaultTimeout, Write: false,
+			ResponseNote: `{"player_path","previous_clip": string|null,"requested_clip","undoable":false,"reason":"Runtime preview switch; Godot schedules the transition"}` +
+				` — previous_clip is the clip name before queuing the switch (null when none).`,
+			DocNote: "Queues `switch_to_clip(target)` on the player's LIVE `AudioStreamPlaybackInteractive` — per upstream: \"Queues on the player's live playback without changing the resource, playback position, or serialized parameters on the player.\" " +
+				"Upstream deliberately does NOT call `require_writable_async` (`Write: false`) and the change is runtime preview-only (never serialized into the scene or resource). " +
+				"Preconditions (any failure returns `VALUE_OUT_OF_RANGE` or `WRONG_TYPE`): the node at `player_path` must carry an `AudioStreamInteractive` (`WRONG_TYPE` otherwise); `clip` must uniquely match an existing clip name whose stream is non-null (no match, null stream, or duplicate names → `VALUE_OUT_OF_RANGE`); and the player must already be previewing it (`player.playing == true`, `player.stream_paused == false`, `player.has_stream_playback() == true`, and its playback cast to `AudioStreamPlaybackInteractive` succeeds) — if stopped or paused, start or resume editor preview audio first or `VALUE_OUT_OF_RANGE` is returned.",
+			Params: []ParamSpec{
+				ps("player-path", "player_path", true, "", "Node path of the AudioStreamPlayer with an AudioStreamInteractive stream"),
+				ps("clip", "clip", true, "", "Target clip name (must uniquely match a playable clip on the stream)"),
+			},
+		},
 	}
 }
 
@@ -286,6 +330,22 @@ func cameraOps() []OpSpec {
 			Domain: "camera", Name: "list", PluginCommand: "camera_list",
 			Summary: "List cameras in the edited scene",
 			Timeout: DefaultTimeout,
+		},
+		{
+			Domain: "camera", Name: "check-framing", PluginCommand: "camera_check_framing",
+			Summary: "Check whether MeshInstance3D targets are inside a Camera3D's frustum",
+			Timeout: DefaultTimeout, Write: false,
+			ResponseNote: `{"camera_path","projection":"perspective"|"orthogonal"|"frustum","viewport_size": [x,y] (or vector serialization),"targets":[{"path","status":"contained"|"outside"|"possible_overlap","outside_planes":[...],"crossed_planes":[...]}]}` +
+				` — frustum plane names are near, far, left, top, right, bottom. status is "outside" when all 8 transformed AABB corners lie outside at least one frustum plane, "possible_overlap" when no plane has all 8 outside but some plane crosses part of the corners, and "contained" otherwise (conservative AABB-vs-frustum classification, not exact mesh-pixel visibility).`,
+			DocNote: "Classifies the world-space AABB of each target `MeshInstance3D` against the live `Camera3D` frustum (`camera.get_frustum()` planes). " +
+				"`camera_path` must resolve inside the edited scene to a `Camera3D` with a viewport, a `World3D`, finite transforms and a positive viewport size; `target_paths` must be a JSON array of 1..16 strings (`_FRAMING_TARGET_LIMIT = 16` — empty array or >16 entries fail `VALUE_OUT_OF_RANGE`, non-string entries fail `WRONG_TYPE`). " +
+				"Each target must resolve inside the edited scene to a `MeshInstance3D` with a non-null `mesh` (`RESOURCE_NOT_FOUND` when mesh is null) and share the camera's `World3D` (`INVALID_PARAMS` otherwise); target AABB and global transform must be finite and non-empty. " +
+				"`scene_file` is an optional expected edited-scene guard (`require_scene_or_error` — non-empty value must equal the active scene's `scene_file_path` or fails `EDITED_SCENE_MISMATCH`). Read-only, synchronous.",
+			Params: []ParamSpec{
+				ps("camera-path", "camera_path", true, "", "Camera3D node path inside the scene"),
+				pj("target-paths", "target_paths", true, "JSON array of 1..16 MeshInstance3D node paths to check framing for"),
+				ps("scene-file", "scene_file", false, "", "Optional scene file path (default = edited scene; non-empty must match active edited scene path)"),
+			},
 		},
 		{
 			Domain: "camera", Name: "apply-preset", PluginCommand: "camera_apply_preset",

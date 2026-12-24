@@ -213,6 +213,11 @@ func TestPluginStatusRejectsNonProject(t *testing.T) {
 // 或被拒握手的 peer_version），install 输出必须带 PROJECT_PLUGIN_MISMATCH
 // warning + next_steps（需求 handshake-rejection-visibility §4.2）。
 func TestPluginInstallWarnsOnInMemoryMismatch(t *testing.T) {
+	// 5020 是模拟存活旧编辑器的测试 pid，用桩注入存活状态（inMemoryPluginVersions 会过滤死 pid）。
+	oldAlive := rejectionPIDAlive
+	rejectionPIDAlive = func(pid int) bool { return pid == 5020 }
+	defer func() { rejectionPIDAlive = oldAlive }()
+
 	dir := stubCacheDir(t)
 	d := startRecordedDaemon(t, dir, "4.2.5")
 	projectDir := writeProjectFile(t)

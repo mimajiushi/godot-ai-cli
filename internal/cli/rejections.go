@@ -196,9 +196,11 @@ func readySessionIDForProject(sessions []any, projectDir string) string {
 // launch 据此给出「完全重启编辑器」的 warning（需求 §4.2）。
 func inMemoryPluginVersions(httpPort int, projectDir string) []map[string]any {
 	var out []map[string]any
+	var sessionsList []any
 	if body, ok := probeKnownDaemonGET(httpPort, "/godot-ai/cli/sessions"); ok {
 		if list, ok := body["sessions"].([]any); ok {
-			for _, item := range list {
+			sessionsList = list
+			for _, item := range sessionsList {
 				sess, ok := item.(map[string]any)
 				if !ok {
 					continue
@@ -214,6 +216,10 @@ func inMemoryPluginVersions(httpPort int, projectDir string) []map[string]any {
 			}
 		}
 	}
+	// RS-040 修复：拒绝记录仅在关联编辑器进程仍存活（或未带 pid 且无 ready 会话取代）时
+	// 才算内存旧版本现况，已退出进程的历史拒绝由 status 的 recent_rejections 原样透出
+	// 但不再冒充内存版本（否则 plugin install 会对已重启的新会话无限假报重启告警）。
+	hasReadySession := readySessionIDForProject(sessionsList, projectDir) != ""
 	for _, r := range recentRejectionsFrom(httpPort) {
 		m, ok := r.(map[string]any)
 		if !ok {
@@ -222,6 +228,20 @@ func inMemoryPluginVersions(httpPort int, projectDir string) []map[string]any {
 		pp, _ := m["project_path"].(string)
 		pv, _ := m["peer_version"].(string)
 		if pv != "" && sameProjectPath(pp, projectDir) {
+			pid := 0
+			switch v := m["editor_pid"].(type) {
+			case int:
+				pid = v
+			case float64:
+				pid = int(v)
+			}
+			if pid > 0 {
+				if !rejectionPIDAlive(pid) {
+					continue
+				}
+			} else if hasReadySession {
+				continue
+			}
 			// probe_version_mismatch 是插件在 HTTP 探针阶段自阻后的主动
 			// 自报（从未发起 WS 握手），source 与握手被拒区分开（需求
 			// handshake-rejection-live-reachability）。
